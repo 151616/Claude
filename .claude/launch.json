@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "blackhole",
+      "runtimeExecutable": "node",
+      "runtimeArgs": ["-e", "const h=require('http'),f=require('fs'),p=require('path');h.createServer((q,r)=>{let u=q.url==='/'?'/blackhole.html':q.url;let fp=p.join(process.cwd(),u);f.readFile(fp,(e,d)=>{if(e){r.writeHead(404);r.end()}else{const ext=p.extname(fp);const ct={'html':'text/html','js':'application/javascript','css':'text/css'}[ext.slice(1)]||'text/plain';r.writeHead(200,{'Content-Type':ct});r.end(d)}})}).listen(3000)"],
+      "port": 3000
+    }
+  ]
+}

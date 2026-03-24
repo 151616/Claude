@@ -1,0 +1,691 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Black Hole Simulation</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body { background: #000; overflow: hidden; font-family: 'Consolas', 'Courier New', monospace; }
+        canvas { display: block; }
+
+        #controls {
+            position: absolute; top: 12px; right: 12px;
+            background: rgba(0, 0, 0, 0.75);
+            color: #88ccff; padding: 16px 18px;
+            border-radius: 10px; border: 1px solid rgba(100, 180, 255, 0.2);
+            min-width: 230px; backdrop-filter: blur(8px);
+            user-select: none;
+        }
+        #controls h3 {
+            text-align: center; margin-bottom: 12px;
+            font-size: 14px; letter-spacing: 1px;
+            color: #aaddff;
+        }
+        .cg { margin: 7px 0; }
+        .cg label {
+            display: flex; justify-content: space-between;
+            font-size: 11px; margin-bottom: 3px; color: #7ab8e0;
+        }
+        .cg input[type="range"] {
+            width: 100%; height: 4px; cursor: pointer;
+            accent-color: #44aaff;
+        }
+        #hud {
+            position: absolute; top: 12px; left: 12px;
+            color: #4f4; font-size: 12px; line-height: 1.6;
+        }
+        #info {
+            position: absolute; bottom: 12px; left: 12px;
+            color: rgba(255,255,255,0.35); font-size: 11px;
+        }
+    </style>
+</head>
+<body>
+
+<div id="hud">
+    <div id="fps">FPS: --</div>
+    <div id="pcount">Particles: --</div>
+</div>
+
+<div id="controls">
+    <h3>⬤ BLACK HOLE</h3>
+
+    <div class="cg">
+        <label>Mass <span id="vMass">5.0</span></label>
+        <input type="range" id="sMass" min="1" max="20" step="0.5" value="5">
+    </div>
+    <div class="cg">
+        <label>Particles <span id="vPart">1500</span></label>
+        <input type="range" id="sPart" min="200" max="5000" step="100" value="1500">
+    </div>
+    <div class="cg">
+        <label>Disk Tilt (°) <span id="vTilt">75</span></label>
+        <input type="range" id="sTilt" min="10" max="90" step="1" value="75">
+    </div>
+    <div class="cg">
+        <label>Lens Strength <span id="vLens">1.0</span></label>
+        <input type="range" id="sLens" min="0" max="3" step="0.1" value="1.0">
+    </div>
+    <div class="cg">
+        <label>Time Scale <span id="vTime">1.0</span></label>
+        <input type="range" id="sTime" min="0.1" max="5" step="0.1" value="1.0">
+    </div>
+    <div class="cg">
+        <label>Bloom <span id="vBloom">1.5</span></label>
+        <input type="range" id="sBloom" min="0" max="4" step="0.1" value="1.5">
+    </div>
+</div>
+
+<div id="info">Scroll to zoom · Drag to orbit · Middle-click to pan</div>
+
+<!-- ============================================================
+     GLSL Shaders
+     ============================================================ -->
+
+<!-- Accretion disk particle vertex shader -->
+<script id="disk-vs" type="x-shader/x-vertex">
+    attribute float aSize;
+    attribute float aTemp;
+    attribute float aAge;
+    attribute float aBeaming;
+
+    varying float vTemp;
+    varying float vAge;
+    varying float vBeaming;
+
+    void main() {
+        vTemp    = aTemp;
+        vAge     = aAge;
+        vBeaming = aBeaming;
+
+        vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
+
+        // Perspective point sizing
+        gl_PointSize = aSize * (250.0 / -mvPos.z);
+        gl_PointSize = clamp(gl_PointSize, 1.0, 24.0);
+        gl_Position  = projectionMatrix * mvPos;
+    }
+</script>
+
+<!-- Accretion disk particle fragment shader -->
+<script id="disk-fs" type="x-shader/x-fragment">
+    varying float vTemp;
+    varying float vAge;
+    varying float vBeaming;
+
+    // Attempt at approximate blackbody color ramp
+    vec3 blackbody(float t) {
+        vec3 cool = vec3(0.8, 0.15, 0.02);   // deep red
+        vec3 warm = vec3(1.0, 0.55, 0.08);    // orange
+        vec3 hot  = vec3(1.0, 0.92, 0.7);     // yellow-white
+        vec3 vhot = vec3(0.65, 0.82, 1.0);    // blue-white
+
+        vec3 c;
+        if      (t < 0.33) c = mix(cool, warm, t / 0.33);
+        else if (t < 0.66) c = mix(warm, hot,  (t - 0.33) / 0.33);
+        else                c = mix(hot,  vhot, (t - 0.66) / 0.34);
+        return c;
+    }
+
+    void main() {
+        // Circular soft-glow point sprite
+        vec2 d = gl_PointCoord - 0.5;
+        float r = length(d);
+        if (r > 0.5) discard;
+        float glow = exp(-r * r * 10.0);
+
+        // Temperature shifted by relativistic beaming:
+        // approaching side appears hotter (blue-shifted), receding side cooler
+        float temp = clamp(vTemp + vBeaming * 0.25, 0.0, 1.0);
+        vec3 color = blackbody(temp);
+
+        // Brightness: inner = brighter, beaming boost
+        float brightness = (0.4 + vTemp * 1.8) * (1.0 + max(vBeaming, 0.0) * 0.6);
+        brightness *= glow;
+
+        // Fade old particles
+        float ageFade = clamp(1.0 - vAge, 0.0, 1.0);
+        brightness *= ageFade;
+
+        gl_FragColor = vec4(color * brightness, brightness * ageFade);
+    }
+</script>
+
+<!-- Gravitational lensing post-process fragment shader -->
+<script id="lens-fs" type="x-shader/x-fragment">
+    uniform sampler2D tDiffuse;
+    uniform vec2  bhScreenPos;   // BH center in UV [0,1]
+    uniform float lensStrength;
+    uniform float bhScreenRadius; // event horizon angular size in UV
+    uniform float aspectRatio;
+
+    varying vec2 vUv;
+
+    void main() {
+        // Work in aspect-corrected space for correct circular distortion
+        vec2 aspectUv = vec2(vUv.x * aspectRatio, vUv.y);
+        vec2 aspectBh = vec2(bhScreenPos.x * aspectRatio, bhScreenPos.y);
+
+        vec2 toBh = aspectBh - aspectUv;   // vector toward BH
+        float dist = length(toBh);
+        vec2 dir  = toBh / (dist + 1e-7);
+
+        float rs = bhScreenRadius * aspectRatio;  // corrected radius
+
+        // --- Deflection profile ---
+        // Primary: Schwarzschild weak-field ~ 1/b
+        float defl = lensStrength * rs / (dist + rs * 0.25);
+        // Secondary: stronger near photon sphere, creates Einstein ring
+        defl += lensStrength * 0.25 * rs * rs / (dist * dist + rs * rs * 0.4);
+
+        // Convert offset back to UV space
+        vec2 offset = dir * defl;
+        offset.x /= aspectRatio;
+
+        vec2 sampleUv = clamp(vUv + offset, 0.0, 1.0);
+        vec4 color = texture2D(tDiffuse, sampleUv);
+
+        // Shadow: fade to black inside event horizon
+        float shadow = smoothstep(rs * 0.4, rs * 1.3, dist);
+        color.rgb *= shadow;
+
+        // Photon ring glow at ~1.5 rs
+        float ringDist = abs(dist - rs * 1.5);
+        float ring = exp(-ringDist * ringDist / (rs * rs * 0.015)) * lensStrength * 0.4;
+        color.rgb += vec3(1.0, 0.7, 0.3) * ring * shadow;
+
+        gl_FragColor = color;
+    }
+</script>
+
+<!-- ============================================================
+     Module imports via importmap (Three.js from CDN)
+     ============================================================ -->
+<script type="importmap">
+{
+    "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+    }
+}
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls }   from 'three/addons/controls/OrbitControls.js';
+import { EffectComposer }  from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass }      from 'three/addons/postprocessing/RenderPass.js';
+import { ShaderPass }      from 'three/addons/postprocessing/ShaderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+
+// =================================================================
+//  CONFIGURATION — all tunable parameters in one place
+// =================================================================
+const CFG = {
+    mass:            5.0,
+    particleCount:   1500,
+    diskInnerFactor: 3.0,     // inner edge at 3·rs  (= ISCO)
+    diskOuterFactor: 16.0,    // outer edge at 16·rs
+    diskTilt:        75,      // degrees
+    lensStrength:    1.0,
+    timeScale:       1.0,
+    bloomStrength:   1.5,
+    starCount:       4000,
+    spawnRate:       15,      // new particles per frame
+    viscousDrag:     0.0008,  // angular-momentum transport proxy
+
+    // Derived — updated when mass changes
+    get rs()  { return this.mass * 0.4; },   // Schwarzschild radius (scaled for visual)
+    get GM()  { return this.rs * 0.5; },
+};
+
+// =================================================================
+//  PHYSICS ENGINE
+//  Uses the Paczyński–Wiita pseudo-Newtonian potential:
+//      Φ(r) = −GM / (r − r_s)
+//  which reproduces key GR orbital features without tensor calculus.
+// =================================================================
+class BlackHolePhysics {
+    constructor(cfg) { this.cfg = cfg; }
+
+    get rs() { return this.cfg.rs; }
+    get GM() { return this.cfg.GM; }
+
+    /**
+     * Gravitational acceleration at position [x,y,z].
+     * From Φ = −GM/(r−rs):  a_r = −GM/(r−rs)²  (attractive)
+     * Returns [ax, ay, az].
+     */
+    acceleration(x, y, z) {
+        const r = Math.sqrt(x * x + y * y + z * z);
+        const rs = this.rs;
+        if (r <= rs * 1.01) return [0, 0, 0];
+
+        const dr   = r - rs;
+        const aRad = -this.GM / (dr * dr);   // radial accel (negative = inward)
+        const invR = 1 / r;
+
+        return [aRad * x * invR, aRad * y * invR, aRad * z * invR];
+    }
+
+    /** Keplerian-like circular velocity at radius r in PW potential */
+    vCircular(r) {
+        const rs = this.rs;
+        if (r <= rs) return 0;
+        return Math.sqrt(this.GM * r) / (r - rs);
+    }
+
+    insideHorizon(x, y, z) {
+        return (x * x + y * y + z * z) <= this.rs * this.rs * 1.02;
+    }
+}
+
+// =================================================================
+//  PARTICLE SYSTEM  (Structure-of-Arrays for cache efficiency)
+// =================================================================
+class ParticleSystem {
+    constructor(physics, cfg) {
+        this.physics = physics;
+        this.cfg     = cfg;
+        this.MAX     = 6000;
+
+        // Position, velocity
+        this.px = new Float32Array(this.MAX);
+        this.py = new Float32Array(this.MAX);
+        this.pz = new Float32Array(this.MAX);
+        this.vx = new Float32Array(this.MAX);
+        this.vy = new Float32Array(this.MAX);
+        this.vz = new Float32Array(this.MAX);
+
+        // Metadata
+        this.age    = new Float32Array(this.MAX);
+        this.maxAge = new Float32Array(this.MAX);
+        this.temp   = new Float32Array(this.MAX);   // 0–1 normalised temperature
+        this.size   = new Float32Array(this.MAX);
+        this.alive  = new Uint8Array(this.MAX);
+
+        this.count      = 0;
+        this.aliveCount = 0;
+        this._diskRot   = new THREE.Matrix4();
+        this.rebuildDiskRotation();
+    }
+
+    rebuildDiskRotation() {
+        this._diskRot.makeRotationX(THREE.MathUtils.degToRad(this.cfg.diskTilt));
+    }
+
+    /** Spawn one particle on the accretion disk */
+    spawn() {
+        // Find a free slot
+        let idx = -1;
+        for (let i = 0; i < this.count; i++) { if (!this.alive[i]) { idx = i; break; } }
+        if (idx === -1) {
+            if (this.count >= this.MAX) return;
+            idx = this.count++;
+        }
+
+        const rs    = this.physics.rs;
+        const inner = this.cfg.diskInnerFactor * rs;
+        const outer = this.cfg.diskOuterFactor * rs;
+
+        // Radius biased toward inner disk (hotter, denser)
+        const r     = inner + (outer - inner) * Math.pow(Math.random(), 0.65);
+        const theta = Math.random() * Math.PI * 2;
+
+        // Disk-plane position (XZ plane before tilt)
+        let lx = r * Math.cos(theta);
+        let ly = (Math.random() - 0.5) * 0.25 * rs;   // thin vertical spread
+        let lz = r * Math.sin(theta);
+
+        // Circular orbit + perturbation
+        const vMag = this.physics.vCircular(r) * (0.88 + Math.random() * 0.24);
+        let lvx = -vMag * Math.sin(theta);
+        let lvy = (Math.random() - 0.5) * vMag * 0.04;
+        let lvz =  vMag * Math.cos(theta);
+
+        // Apply disk tilt
+        const p = new THREE.Vector3(lx, ly, lz).applyMatrix4(this._diskRot);
+        const v = new THREE.Vector3(lvx, lvy, lvz).applyMatrix4(this._diskRot);
+
+        this.px[idx] = p.x;  this.py[idx] = p.y;  this.pz[idx] = p.z;
+        this.vx[idx] = v.x;  this.vy[idx] = v.y;  this.vz[idx] = v.z;
+
+        this.age[idx]    = 0;
+        this.maxAge[idx] = 4 + Math.random() * 14;
+        this.size[idx]   = 0.5 + Math.random() * 1.5;
+        this.alive[idx]  = 1;
+
+        // Temperature from radius (inner = 1, outer ≈ 0.2)
+        const normR = (r - inner) / (outer - inner);
+        this.temp[idx] = 1.0 - normR * 0.8;
+    }
+
+    /** Advance simulation one tick using kick-drift-kick (leapfrog) */
+    update(dt) {
+        dt *= this.cfg.timeScale;
+        const drag = 1.0 - this.cfg.viscousDrag;
+
+        let alive = 0;
+        for (let i = 0; i < this.count; i++) {
+            if (!this.alive[i]) continue;
+
+            // Acceleration at current pos
+            const [ax, ay, az] = this.physics.acceleration(this.px[i], this.py[i], this.pz[i]);
+
+            // Kick
+            this.vx[i] = (this.vx[i] + ax * dt) * drag;
+            this.vy[i] = (this.vy[i] + ay * dt) * drag;
+            this.vz[i] = (this.vz[i] + az * dt) * drag;
+
+            // Drift
+            this.px[i] += this.vx[i] * dt;
+            this.py[i] += this.vy[i] * dt;
+            this.pz[i] += this.vz[i] * dt;
+
+            this.age[i] += dt;
+
+            // Update temperature from current radius
+            const r  = Math.sqrt(this.px[i] ** 2 + this.py[i] ** 2 + this.pz[i] ** 2);
+            const rs = this.physics.rs;
+            const t  = 1.0 - Math.min((r - rs) / (this.cfg.diskOuterFactor * rs), 1);
+            this.temp[i] = Math.max(t, 0);
+
+            // Kill if inside horizon or too old
+            if (this.physics.insideHorizon(this.px[i], this.py[i], this.pz[i]) ||
+                this.age[i] > this.maxAge[i] || r > this.cfg.diskOuterFactor * rs * 2) {
+                this.alive[i] = 0;
+            } else {
+                alive++;
+            }
+        }
+        this.aliveCount = alive;
+
+        // Replenish particles
+        const toSpawn = Math.min(this.cfg.spawnRate, this.cfg.particleCount - alive);
+        for (let s = 0; s < toSpawn; s++) this.spawn();
+    }
+}
+
+// =================================================================
+//  RENDERER  (Three.js scene, materials, post-processing)
+// =================================================================
+class BlackHoleRenderer {
+    constructor(physics, particles, cfg) {
+        this.physics   = physics;
+        this.particles = particles;
+        this.cfg       = cfg;
+
+        this._initScene();
+        this._initBlackHole();
+        this._initStarfield();
+        this._initDiskPoints();
+        this._initPostProcessing();
+        this._initControls();
+
+        window.addEventListener('resize', () => this._onResize());
+    }
+
+    // ---------- scene ----------
+    _initScene() {
+        this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+        this.renderer.setSize(window.innerWidth, window.innerHeight);
+        this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+        this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+        this.renderer.toneMappingExposure = 1.0;
+        document.body.prepend(this.renderer.domElement);
+
+        this.scene  = new THREE.Scene();
+        this.camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 800);
+        this.camera.position.set(0, 12, 28);
+    }
+
+    // ---------- black hole sphere + photon ring ----------
+    _initBlackHole() {
+        // Event horizon: solid black sphere
+        this.bhSphere = new THREE.Mesh(
+            new THREE.SphereGeometry(1, 48, 48),
+            new THREE.MeshBasicMaterial({ color: 0x000000 })
+        );
+        this.scene.add(this.bhSphere);
+
+        // Faint photon-ring torus at 1.5·rs
+        this.photonRing = new THREE.Mesh(
+            new THREE.TorusGeometry(1.5, 0.04, 16, 100),
+            new THREE.MeshBasicMaterial({ color: 0xffaa44, transparent: true, opacity: 0.5 })
+        );
+        this.scene.add(this.photonRing);
+    }
+
+    // ---------- background stars ----------
+    _initStarfield() {
+        const n   = this.cfg.starCount;
+        const pos = new Float32Array(n * 3);
+        const col = new Float32Array(n * 3);
+
+        for (let i = 0; i < n; i++) {
+            const theta = Math.random() * 2 * Math.PI;
+            const phi   = Math.acos(2 * Math.random() - 1);
+            const r     = 180 + Math.random() * 120;
+            pos[i * 3]     = r * Math.sin(phi) * Math.cos(theta);
+            pos[i * 3 + 1] = r * Math.sin(phi) * Math.sin(theta);
+            pos[i * 3 + 2] = r * Math.cos(phi);
+
+            // Vary colour temperature
+            const t = Math.random();
+            if (t < 0.25)      { col[i*3]=0.65; col[i*3+1]=0.78; col[i*3+2]=1.0; }   // blue
+            else if (t < 0.75) { col[i*3]=1.0;  col[i*3+1]=1.0;  col[i*3+2]=1.0; }   // white
+            else               { col[i*3]=1.0;  col[i*3+1]=0.88; col[i*3+2]=0.65; }   // warm
+        }
+
+        const geo = new THREE.BufferGeometry();
+        geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+        geo.setAttribute('color',    new THREE.BufferAttribute(col, 3));
+        this.scene.add(new THREE.Points(geo, new THREE.PointsMaterial({
+            size: 0.45, vertexColors: true, sizeAttenuation: true,
+            transparent: true, opacity: 0.85,
+        })));
+    }
+
+    // ---------- accretion-disk point cloud ----------
+    _initDiskPoints() {
+        const MAX = this.particles.MAX;
+        this._dPos  = new Float32Array(MAX * 3);
+        this._dSize = new Float32Array(MAX);
+        this._dTemp = new Float32Array(MAX);
+        this._dAge  = new Float32Array(MAX);
+        this._dBeam = new Float32Array(MAX);
+
+        this.diskGeo = new THREE.BufferGeometry();
+        this.diskGeo.setAttribute('position', new THREE.BufferAttribute(this._dPos, 3));
+        this.diskGeo.setAttribute('aSize',    new THREE.BufferAttribute(this._dSize, 1));
+        this.diskGeo.setAttribute('aTemp',    new THREE.BufferAttribute(this._dTemp, 1));
+        this.diskGeo.setAttribute('aAge',     new THREE.BufferAttribute(this._dAge, 1));
+        this.diskGeo.setAttribute('aBeaming', new THREE.BufferAttribute(this._dBeam, 1));
+
+        const mat = new THREE.ShaderMaterial({
+            vertexShader:   document.getElementById('disk-vs').textContent,
+            fragmentShader: document.getElementById('disk-fs').textContent,
+            transparent: true,
+            depthWrite: false,
+            blending: THREE.AdditiveBlending,
+        });
+
+        this.diskPoints = new THREE.Points(this.diskGeo, mat);
+        this.scene.add(this.diskPoints);
+    }
+
+    // ---------- post-processing: bloom + gravitational lensing ----------
+    _initPostProcessing() {
+        this.composer = new EffectComposer(this.renderer);
+        this.composer.addPass(new RenderPass(this.scene, this.camera));
+
+        this.bloomPass = new UnrealBloomPass(
+            new THREE.Vector2(window.innerWidth, window.innerHeight),
+            this.cfg.bloomStrength, 0.45, 0.15
+        );
+        this.composer.addPass(this.bloomPass);
+
+        this._lensUniforms = {
+            tDiffuse:       { value: null },
+            bhScreenPos:    { value: new THREE.Vector2(0.5, 0.5) },
+            lensStrength:   { value: 0.03 },
+            bhScreenRadius: { value: 0.05 },
+            aspectRatio:    { value: window.innerWidth / window.innerHeight },
+        };
+        this.composer.addPass(new ShaderPass({
+            uniforms:       this._lensUniforms,
+            vertexShader:   `varying vec2 vUv; void main(){ vUv=uv; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0); }`,
+            fragmentShader: document.getElementById('lens-fs').textContent,
+        }));
+    }
+
+    // ---------- orbit controls ----------
+    _initControls() {
+        this.controls = new OrbitControls(this.camera, this.renderer.domElement);
+        this.controls.enableDamping  = true;
+        this.controls.dampingFactor  = 0.06;
+        this.controls.minDistance    = 4;
+        this.controls.maxDistance    = 200;
+        this.controls.target.set(0, 0, 0);
+    }
+
+    // ---------- per-frame updates ----------
+
+    /** Sync particle data → GPU buffers + compute beaming */
+    syncDisk() {
+        const ps  = this.particles;
+        const cam = this.camera.position;
+        let n = 0;
+
+        for (let i = 0; i < ps.count; i++) {
+            if (!ps.alive[i]) continue;
+            const j3 = n * 3;
+
+            this._dPos[j3]     = ps.px[i];
+            this._dPos[j3 + 1] = ps.py[i];
+            this._dPos[j3 + 2] = ps.pz[i];
+            this._dSize[n]     = ps.size[i];
+            this._dTemp[n]     = ps.temp[i];
+            this._dAge[n]      = ps.age[i] / ps.maxAge[i];
+
+            // Relativistic beaming: dot(v, cam−pos) / |cam−pos|
+            // Positive when particle moves toward camera → blue-shift & brightness boost
+            const dx = cam.x - ps.px[i], dy = cam.y - ps.py[i], dz = cam.z - ps.pz[i];
+            const invD = 1 / (Math.sqrt(dx*dx + dy*dy + dz*dz) + 1e-8);
+            const vDot = (ps.vx[i]*dx + ps.vy[i]*dy + ps.vz[i]*dz) * invD;
+            const r    = Math.sqrt(ps.px[i]**2 + ps.py[i]**2 + ps.pz[i]**2);
+            const vC   = this.physics.vCircular(r) || 1;
+            this._dBeam[n] = vDot / vC;   // normalised beaming factor
+
+            n++;
+        }
+
+        this.diskGeo.setDrawRange(0, n);
+        this.diskGeo.getAttribute('position').needsUpdate = true;
+        this.diskGeo.getAttribute('aSize').needsUpdate    = true;
+        this.diskGeo.getAttribute('aTemp').needsUpdate    = true;
+        this.diskGeo.getAttribute('aAge').needsUpdate     = true;
+        this.diskGeo.getAttribute('aBeaming').needsUpdate = true;
+    }
+
+    /** Update event-horizon / photon-ring scale and tilt */
+    syncBlackHole() {
+        const rs   = this.physics.rs;
+        const tilt = THREE.MathUtils.degToRad(this.cfg.diskTilt);
+
+        this.bhSphere.scale.setScalar(rs);
+        this.photonRing.scale.setScalar(rs);
+        this.photonRing.rotation.x = tilt;
+    }
+
+    /** Project BH center to screen space for the lensing shader */
+    syncLensing() {
+        const ndc = new THREE.Vector3(0, 0, 0).project(this.camera);
+        this._lensUniforms.bhScreenPos.value.set((ndc.x + 1) * 0.5, (ndc.y + 1) * 0.5);
+
+        const rs   = this.physics.rs;
+        const dist = this.camera.position.length();
+        const fov  = THREE.MathUtils.degToRad(this.camera.fov);
+        this._lensUniforms.bhScreenRadius.value = (rs / (dist * Math.tan(fov / 2))) * 0.5;
+        this._lensUniforms.lensStrength.value    = this.cfg.lensStrength * 0.035;
+        this._lensUniforms.aspectRatio.value     = window.innerWidth / window.innerHeight;
+    }
+
+    render() {
+        this.controls.update();
+        this.syncBlackHole();
+        this.syncDisk();
+        this.syncLensing();
+        this.bloomPass.strength = this.cfg.bloomStrength;
+        this.composer.render();
+    }
+
+    _onResize() {
+        const w = window.innerWidth, h = window.innerHeight;
+        this.camera.aspect = w / h;
+        this.camera.updateProjectionMatrix();
+        this.renderer.setSize(w, h);
+        this.composer.setSize(w, h);
+    }
+}
+
+// =================================================================
+//  MAIN — wire everything together
+// =================================================================
+const physics   = new BlackHolePhysics(CFG);
+const particles = new ParticleSystem(physics, CFG);
+const view      = new BlackHoleRenderer(physics, particles, CFG);
+
+// Initial particle burst — fill the disk instantly
+for (let i = 0; i < CFG.particleCount; i++) particles.spawn();
+
+// ---- UI sliders ----
+const bind = (sId, vId, key, parse = parseFloat) => {
+    const s = document.getElementById(sId);
+    const v = document.getElementById(vId);
+    s.addEventListener('input', () => {
+        CFG[key] = parse(s.value);
+        v.textContent = s.value;
+        if (key === 'diskTilt') particles.rebuildDiskRotation();
+    });
+};
+bind('sMass',  'vMass',  'mass');
+bind('sPart',  'vPart',  'particleCount', v => parseInt(v, 10));
+bind('sTilt',  'vTilt',  'diskTilt',      v => parseInt(v, 10));
+bind('sLens',  'vLens',  'lensStrength');
+bind('sTime',  'vTime',  'timeScale');
+bind('sBloom', 'vBloom', 'bloomStrength');
+
+// ---- animation loop ----
+const fpsEl = document.getElementById('fps');
+const pcEl  = document.getElementById('pcount');
+let frames = 0, lastFps = performance.now(), lastT = performance.now();
+
+function loop(now) {
+    requestAnimationFrame(loop);
+
+    const dt = Math.min((now - lastT) / 1000, 0.05);   // cap at 50 ms to avoid spiral-of-death
+    lastT = now;
+
+    // Sub-step physics for stability at high time-scale
+    const steps = 3;
+    const sub   = dt / steps;
+    for (let s = 0; s < steps; s++) particles.update(sub);
+
+    view.render();
+
+    // HUD
+    frames++;
+    if (now - lastFps > 500) {
+        fpsEl.textContent  = `FPS: ${(frames / ((now - lastFps) / 1000)).toFixed(0)}`;
+        pcEl.textContent   = `Particles: ${particles.aliveCount}`;
+        frames = 0;
+        lastFps = now;
+    }
+}
+
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
